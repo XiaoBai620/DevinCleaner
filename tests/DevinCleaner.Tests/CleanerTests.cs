@@ -30,14 +30,16 @@ public sealed class CleanerTests
     {
         using var fixture = new Fixture();
         var plan = fixture.Cleaner.PlanCleanup(new Selection([Fixture.Ids[0]]));
-        Assert.Equal(1 + 3 + 1 + 1 + 1, plan.DatabaseRows);
+        Assert.Equal(Fixture.RowsPerSession, plan.DatabaseRows);
+        Assert.Equal(fixture.SessionTables.Order(), plan.Tables.Select(t => t.Name).Order());
+        Assert.All(plan.Tables, t => Assert.Equal(t.Name == "message_nodes" ? 3 : 1, t.Rows));
 
         var result = fixture.Cleaner.Execute(plan.Id);
 
         Assert.Equal(1, result.DeletedSessions);
         Assert.Equal(0, fixture.Total(Fixture.Ids[0]));
-        Assert.Equal(7, fixture.Total(Fixture.Ids[1]));
-        Assert.Equal(7, fixture.Total(Fixture.Ids[2]));
+        Assert.Equal(Fixture.RowsPerSession, fixture.Total(Fixture.Ids[1]));
+        Assert.Equal(Fixture.RowsPerSession, fixture.Total(Fixture.Ids[2]));
         Assert.False(File.Exists(fixture.LockPath(Fixture.Ids[0])));
         Assert.True(File.Exists(fixture.LockPath("orphan-one")));
         var backup = Assert.Single(fixture.Cleaner.Backups());
@@ -64,7 +66,7 @@ public sealed class CleanerTests
             var plan = fixture.Cleaner.PlanCleanup(new Selection([Fixture.Ids[0]]));
             fixture.Cleaner.Execute(plan.Id);
             Assert.Equal(0, fixture.Total(Fixture.Ids[0]));
-            Assert.Equal(7, fixture.Total(Fixture.Ids[1]));
+            Assert.Equal(Fixture.RowsPerSession, fixture.Total(Fixture.Ids[1]));
         }
     }
 
@@ -75,7 +77,7 @@ public sealed class CleanerTests
         var plan = fixture.Cleaner.PlanCleanup(new Selection([Fixture.Ids[0]]));
         using (fixture.HoldLock(Fixture.Ids[0]))
             Assert.Throws<CleanerException>(() => fixture.Cleaner.Execute(plan.Id));
-        Assert.Equal(7, fixture.Total(Fixture.Ids[0]));
+        Assert.Equal(Fixture.RowsPerSession, fixture.Total(Fixture.Ids[0]));
         Assert.Empty(fixture.Cleaner.Backups());
     }
 
@@ -88,7 +90,7 @@ public sealed class CleanerTests
             Fixture.Exec(db, "INSERT INTO message_nodes (session_id,node_id,chat_message,created_at) VALUES ($p0,99,'late',2)", Fixture.Ids[0]);
         var error = Assert.Throws<CleanerException>(() => fixture.Cleaner.Execute(plan.Id));
         Assert.Contains("预览后", error.Message);
-        Assert.Equal(8, fixture.Total(Fixture.Ids[0]));
+        Assert.Equal(Fixture.RowsPerSession + 1, fixture.Total(Fixture.Ids[0]));
         Assert.Empty(fixture.Cleaner.Backups());
     }
 
@@ -100,8 +102,8 @@ public sealed class CleanerTests
         var plan = fixture.Cleaner.PlanCleanup(new Selection([Fixture.Ids[0], Fixture.Ids[1]]));
         var error = Assert.Throws<CleanerException>(() => fixture.Cleaner.Execute(plan.Id));
         Assert.Contains("未删除任何会话", error.Message);
-        Assert.Equal(7, fixture.Total(Fixture.Ids[0]));
-        Assert.Equal(7, fixture.Total(Fixture.Ids[1]));
+        Assert.Equal(Fixture.RowsPerSession, fixture.Total(Fixture.Ids[0]));
+        Assert.Equal(Fixture.RowsPerSession, fixture.Total(Fixture.Ids[1]));
         Assert.True(File.Exists(fixture.LockPath(Fixture.Ids[0])));
         Assert.Empty(Directory.Exists(fixture.BackupRoot) ? Directory.GetFiles(fixture.BackupRoot) : []);
     }
@@ -117,13 +119,76 @@ public sealed class CleanerTests
     }
 
     [Fact]
-    public void UnknownSchemaOnlyAllowsBrowsing()
+    public void LegacyLayoutStillSupportsCleanupAndRestore()
+    {
+        using var fixture = new Fixture(legacy: true);
+        using (var db = fixture.Open()) Assert.Equal(Catalog.LegacySchemaHash, Db.SchemaHash(db));
+        var id = Fixture.Ids[0];
+        var plan = fixture.Cleaner.PlanCleanup(new Selection([id]));
+        Assert.Equal(7, plan.DatabaseRows);
+        var backup = fixture.Cleaner.Execute(plan.Id).BackupPath!;
+        Assert.Equal(0, fixture.Total(id));
+        Assert.Equal(1, fixture.Cleaner.Restore(backup, [id]).Restored);
+        Assert.Equal(7, fixture.Total(id));
+    }
+
+    [Fact]
+    public void SearchIndexFollowsOnlyDeletedAndRestoredMessages()
     {
         using var fixture = new Fixture();
-        using (var db = fixture.Open()) Fixture.Exec(db, "ALTER TABLE sessions ADD COLUMN future_column TEXT");
+        using var db = fixture.Open();
+        long[] Search() => Db.Rows(db, "SELECT rowid FROM message_search WHERE message_search MATCH 'answer' ORDER BY rowid")
+            .Select(r => (long)r[0]!).ToArray();
+        var before = Search();
+        Assert.Equal(Fixture.Ids.Length, before.Length);
+        var plan = fixture.Cleaner.PlanCleanup(new Selection([Fixture.Ids[0]]));
+        var backup = fixture.Cleaner.Execute(plan.Id).BackupPath!;
+        Assert.Equal(before[1..], Search());
+        fixture.Cleaner.Restore(backup, [Fixture.Ids[0]]);
+        Assert.Equal(before, Search());
+        Fixture.Exec(db, "INSERT INTO message_search(message_search) VALUES('integrity-check')");
+        Assert.Empty(Db.Rows(db, "PRAGMA foreign_key_check"));
+    }
+
+    [Theory]
+    [InlineData("INSERT INTO live_row_times VALUES ($p0,'row-2','later')")]
+    [InlineData("DELETE FROM subagent_heads WHERE session_id=$p0")]
+    [InlineData("DELETE FROM session_window_tools WHERE session_id=$p0")]
+    public void RelatedRowChangesAfterBackupAbortDeletion(string sql)
+    {
+        using var fixture = new Fixture();
+        var id = Fixture.Ids[0];
+        var plan = fixture.Cleaner.PlanCleanup(new Selection([id]));
+        fixture.Cleaner.Hooks.AfterBackup = () =>
+        {
+            using var db = fixture.Open();
+            Fixture.Exec(db, sql, id);
+        };
+        Assert.Throws<CleanerException>(() => fixture.Cleaner.Execute(plan.Id));
+        Assert.Equal(1, fixture.Count("sessions", id));
+        Assert.Empty(fixture.Cleaner.Backups());
+    }
+
+    [Theory]
+    [InlineData("ALTER TABLE sessions ADD COLUMN future_column TEXT")]
+    [InlineData("DROP TRIGGER message_search_after_delete")]
+    [InlineData("INSERT INTO refinery_schema_history VALUES (22,'future','2026-12-24','0')")]
+    public void UnknownSchemaOnlyAllowsBrowsing(string change)
+    {
+        using var fixture = new Fixture();
+        var stale = fixture.Cleaner.PlanCleanup(new Selection([Fixture.Ids[0]]));
+        var lockPlan = fixture.Cleaner.PlanCleanup(new Selection([], CleanOrphanLocks: true));
+        using (var db = fixture.Open()) Fixture.Exec(db, change);
         var snapshot = fixture.Cleaner.Snapshot();
         Assert.False(snapshot.Supported);
         Assert.NotEmpty(snapshot.Warnings);
+        Assert.NotEmpty(fixture.Cleaner.Conversation(Fixture.Ids[0]));
+        Assert.Throws<CleanerException>(() => fixture.Cleaner.PlanCleanup(new Selection([], CleanOrphanLocks: true)));
+        Assert.Throws<CleanerException>(() => fixture.Cleaner.Execute(stale.Id));
+        Assert.Throws<CleanerException>(() => fixture.Cleaner.Execute(lockPlan.Id));
+        Assert.True(File.Exists(fixture.LockPath("orphan-one")));
+        Assert.Equal(Fixture.RowsPerSession, fixture.Total(Fixture.Ids[0]));
+        Assert.Empty(fixture.Cleaner.Backups());
         Assert.All(snapshot.Sessions, s => Assert.False(s.CanDelete));
         Assert.Throws<CleanerException>(() => fixture.Cleaner.PlanCleanup(new Selection([Fixture.Ids[0]])));
     }
@@ -237,7 +302,7 @@ public sealed class CleanerTests
         string Dump(string id)
         {
             using var db = fixture.Open();
-            return string.Join("|", Fixture.SessionTables.SelectMany(t => Db.Rows(db, $"SELECT * FROM {t} WHERE {(t == "sessions" ? "id" : "session_id")}=$p0 ORDER BY 1", [id]))
+            return string.Join("|", fixture.SessionTables.SelectMany(t => Db.Rows(db, $"SELECT * FROM {t} WHERE {(t == "sessions" ? "id" : "session_id")}=$p0 ORDER BY 1", [id]))
                 .Select(r => string.Join(",", r.Select(v => v?.ToString()))));
         }
         var before = Dump(Fixture.Ids[0]);
@@ -253,6 +318,21 @@ public sealed class CleanerTests
         Assert.Equal(0, again.Restored);
         Assert.Equal([Fixture.Ids[0]], again.Skipped);
         Assert.NotNull(fixture.Cleaner.Backups().Single().Sessions.Single(s => s.Id == Fixture.Ids[0]).BlockedReason);
+    }
+
+    [Fact]
+    public void BackupsFromAnotherLayoutCannotBeRestored()
+    {
+        using var legacy = new Fixture(legacy: true);
+        using var current = new Fixture();
+        var id = Fixture.Ids[0];
+        var backup = legacy.Cleaner.Execute(legacy.Cleaner.PlanCleanup(new Selection([id])).Id).BackupPath!;
+        current.Cleaner.Execute(current.Cleaner.PlanCleanup(new Selection([id])).Id);
+        var copy = Path.Combine(current.BackupRoot, Path.GetFileName(backup));
+        File.Copy(backup, copy);
+        Assert.NotNull(current.Cleaner.Backups().Single(b => b.Path == copy).Problem);
+        Assert.Throws<CleanerException>(() => current.Cleaner.Restore(copy, [id]));
+        Assert.Equal(0, current.Total(id));
     }
 
     [Fact]
@@ -284,6 +364,6 @@ public sealed class CleanerTests
         fixture.Cleaner.Snapshot();
         fixture.Cleaner.PlanCleanup(new Selection([Fixture.Ids[0]]));
         Assert.Equal(before, File.ReadAllBytes(file));
-        Assert.Equal(7, fixture.Total(Fixture.Ids[0]));
+        Assert.Equal(Fixture.RowsPerSession, fixture.Total(Fixture.Ids[0]));
     }
 }

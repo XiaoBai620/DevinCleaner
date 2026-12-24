@@ -37,6 +37,21 @@ public sealed class MainFormTests
     });
 
     [Fact]
+    public void UnknownSchemaKeepsConversationsReadableAndDisablesCleanup() => OnSta(() =>
+    {
+        using var fixture = new Fixture();
+        using (var db = fixture.Open()) Fixture.Exec(db, "DROP TRIGGER message_search_after_delete");
+        using var form = Create(fixture);
+        var grid = Field<DataGridView>(form, "list");
+        grid.CurrentCell = grid.Rows[0].Cells[1];
+        CheckRow(grid, Fixture.Ids[0]);
+        Assert.Empty(Field<HashSet<string>>(form, "selected"));
+        Assert.True(Field<Button>(form, "viewConversation").Enabled);
+        Assert.False(Field<CheckBox>(form, "cleanLocks").Enabled);
+        Assert.False(Field<Button>(form, "preview").Enabled);
+    });
+
+    [Fact]
     public void MaintenanceOptionsEnablePreviewWithoutSessions() => OnSta(() =>
     {
         using var fixture = new Fixture();

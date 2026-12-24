@@ -20,7 +20,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\DevinCleaner\DevinCleaner.csproj" />
-    <None Include="fixture-schema.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="fixture-schema*.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

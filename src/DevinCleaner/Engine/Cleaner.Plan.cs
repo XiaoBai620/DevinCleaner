@@ -6,8 +6,10 @@ public sealed partial class Cleaner
     {
         var ids = selection.SessionIds.Distinct(StringComparer.Ordinal).ToList();
         if (ids.Count == 0 && !selection.CleanOrphanLocks) throw new CleanerException("没有选择任何清理内容。");
-        var snapshot = Snapshot();
-        if (ids.Count > 0 && !snapshot.Supported) throw new CleanerException("数据库结构未验证，不能删除会话。");
+        using var db = OpenRead();
+        using var read = db.BeginTransaction(deferred: true);
+        var snapshot = ReadSnapshot(db, out var layout);
+        if (layout is null) throw new CleanerException("数据库结构未验证，只允许浏览，不能执行清理。");
         var byId = snapshot.Sessions.ToDictionary(s => s.Id, StringComparer.Ordinal);
         var sessions = new List<SessionInfo>();
         foreach (var id in ids)
@@ -18,10 +20,10 @@ public sealed partial class Cleaner
         }
 
         var stamps = new Dictionary<string, SessionStamp>(StringComparer.Ordinal);
-        using (var db = OpenRead())
-            foreach (var id in ids) stamps[id] = Stamp(db, id);
-        var tables = ids.Count == 0 ? [] : Catalog.ChildTables.Append(Catalog.SessionTable)
-            .Select(t => new PlanTable(t, stamps.Values.Sum(s => RowsOf(s, t)))).ToList();
+        foreach (var id in ids) stamps[id] = Stamp(db, layout, id);
+        read.Commit();
+        var tables = ids.Count == 0 ? [] : layout.SessionTables
+            .Select(t => new PlanTable(t, stamps.Values.Sum(s => s.Rows[t]))).ToList();
         var warnings = new List<string>();
         if (ids.Count > 0) warnings.Add($"删除前会把所选会话的全部记录备份到 {BackupRoot}，可在「备份与恢复」中恢复。");
         warnings.Add("Devin 的 summaries 目录中的历史摘要文件无法可靠对应到会话，本工具不修改它们。");
@@ -31,7 +33,7 @@ public sealed partial class Cleaner
         lock (gate)
         {
             foreach (var expired in plans.Where(p => p.Value.Public.ExpiresAt < DateTimeOffset.Now).Select(p => p.Key).ToList()) plans.Remove(expired);
-            plans[plan.Id] = new PlanState(plan, stamps);
+            plans[plan.Id] = new PlanState(plan, layout, stamps);
         }
         return plan;
     }

@@ -29,14 +29,14 @@ Windows 桌面小工具：浏览本机 Devin CLI / Devin 桌面版的对话记�
 
 | 选项 | 处理内容 |
 |---|---|
-| 勾选会话 | `sessions.db` 中该会话在 `sessions`、`message_nodes`、`tool_call_state`、`prompt_history`、`rendered_commits` 的所有行，以及它的 `session_locks\<id>.lock` |
+| 勾选会话 | `sessions.db` 中该会话在 `sessions`、`message_nodes`、`tool_call_state`、`prompt_history`、`rendered_commits` 的所有行，迁移版本 21 还包括 `subagent_heads`、`live_row_times`、`session_window_tools`。删除和恢复消息时，由 Devin 的触发器同步全文搜索索引。删除会话时也会移除对应的 `session_locks\<id>.lock` |
 | 孤立锁文件 | `session_locks` 中没有对应会话、也未被任何进程占用的 `.lock` 文件。Devin 打开会话时用它标记“正在使用”，只记录进程号（几字节），会话删除后常被遗留；删除不影响任何对话 |
 
 `summaries` 目录中的历史摘要文件无法可靠对应到会话，本工具不修改。设置、登录信息、技能、MCP 配置和云端记录都不在清理范围。
 
 ## 安全
 
-- 数据库结构指纹（所有表和触发器定义的 SHA-256）来自 **2026-11-08** 的 Devin（迁移版本 16），不匹配时只允许浏览。
+- 已验证 Devin 迁移版本 16 和 21。迁移版本和数据库结构指纹（所有表和触发器定义的 SHA-256）必须同时匹配，否则只允许浏览，不能清理会话或孤立锁文件。
 - 运行状态按锁文件是否被占用判断：Devin 会话打开期间一直占用 `session_locks\<id>.lock`。锁文件里的 PID 可能已被系统复用，不作为依据。
 - 执行时先独占所选会话的锁文件，再复查结构指纹和每个会话的行数、最大消息行号、最后活动时间；预览后有变化就拒绝。
 - 所选会话的全部行先写入 `%LOCALAPPDATA%\DevinCleaner\Backups\sessions-*.db`，逐表校验行数并通过 `quick_check` 后才在单个事务中删除；任何一步失败都会回滚并移除备份。

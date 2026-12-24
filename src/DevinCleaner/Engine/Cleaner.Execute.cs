@@ -39,15 +39,15 @@ public sealed partial class Cleaner
         lock (gate) plans.Remove(planId);
 
         if (plan.LockFiles.Count > 0) progress?.Report("正在删除孤立锁文件");
-        var removed = plan.LockFiles.Count == 0 ? 0 : RemoveOrphanLocks(plan.LockFiles);
+        var removed = plan.LockFiles.Count == 0 ? 0 : RemoveOrphanLocks(state);
         return new ExecuteResult(backup, ids.Count, removed);
     });
 
-    private void AssertUnchanged(SqliteConnection db, PlanState state)
+    private static void AssertUnchanged(SqliteConnection db, PlanState state)
     {
-        if (!SchemaSupported(db)) throw new CleanerException("数据库结构在预览后发生变化，请重新预览。");
+        if (Catalog.Identify(db) != state.Layout) throw new CleanerException("数据库结构在预览后发生变化，请重新预览。");
         foreach (var (id, stamp) in state.Stamps)
-            if (Stamp(db, id) != stamp) throw new CleanerException($"会话 {id} 在预览后有新的变化，请刷新后重新预览。");
+            if (!stamp.Matches(Stamp(db, state.Layout, id))) throw new CleanerException($"会话 {id} 在预览后有新的变化，请刷新后重新预览。");
     }
 
     [GeneratedRegex(@"^CREATE TABLE\s+")]
@@ -68,13 +68,13 @@ public sealed partial class Cleaner
                 Db.Exec(created, "PRAGMA user_version=1");
             }
             using var db = Db.Open(DatabasePath, writable: true);
-            AssertUnchanged(db, state);
             Db.Exec(db, "ATTACH DATABASE $p0 AS bak", [file]);
             var ids = state.Public.Selection.SessionIds.Cast<object>().ToList();
             var inList = Db.In(ids.Count);
             using (var transaction = db.BeginTransaction())
             {
-                foreach (var table in Catalog.BackupTables)
+                AssertUnchanged(db, state);
+                foreach (var table in state.Layout.BackupTables)
                 {
                     var sql = Db.TableSql(db, "main", table) ?? throw new CleanerException($"数据库缺少表 {table}。");
                     Db.Exec(db, CreateTable().Replace(sql, "CREATE TABLE bak.", 1));
@@ -85,10 +85,10 @@ public sealed partial class Cleaner
             }
             progress?.Report("正在校验备份");
             foreach (var (id, stamp) in state.Stamps)
-                foreach (var table in Catalog.ChildTables.Append(Catalog.SessionTable))
+                foreach (var table in state.Layout.SessionTables)
                 {
                     var column = table == Catalog.SessionTable ? "id" : "session_id";
-                    if (Db.Long(db, $"SELECT count(*) FROM bak.{table} WHERE {column}=$p0", [id]) != RowsOf(stamp, table))
+                    if (Db.Long(db, $"SELECT count(*) FROM bak.{table} WHERE {column}=$p0", [id]) != stamp.Rows[table])
                         throw new CleanerException($"备份校验失败：{id}/{table}");
                 }
             if (Db.Scalar(db, "PRAGMA bak.quick_check") as string != "ok") throw new CleanerException("备份文件一致性校验失败。");
@@ -110,21 +110,27 @@ public sealed partial class Cleaner
         using var db = Db.Open(DatabasePath, writable: true);
         using var transaction = db.BeginTransaction(deferred: false);
         AssertUnchanged(db, state);
-        foreach (var table in Catalog.ChildTables)
+        foreach (var table in state.Layout.ChildTables)
             Db.Exec(db, $"DELETE FROM {table} WHERE session_id IN ({inList})", ids);
         Db.Exec(db, $"DELETE FROM {Catalog.SessionTable} WHERE id IN ({inList})", ids);
-        foreach (var table in Catalog.ChildTables.Append(Catalog.SessionTable))
+        foreach (var table in state.Layout.SessionTables)
             if (Db.Long(db, $"SELECT count(*) FROM {table} WHERE {(table == Catalog.SessionTable ? "id" : "session_id")} IN ({inList})", ids) != 0)
                 throw new CleanerException($"删除结果校验失败：{table}");
         Hooks.BeforeCommit?.Invoke();
         transaction.Commit();
     }
 
-    private int RemoveOrphanLocks(IReadOnlyList<string> ids)
+    private int RemoveOrphanLocks(PlanState state)
     {
         using var db = OpenRead();
+        if (Catalog.Identify(db) != state.Layout)
+        {
+            // A mixed plan may have already committed its session deletion.
+            if (state.Public.Sessions.Count > 0) return 0;
+            throw new CleanerException("数据库结构在预览后发生变化，请重新预览。");
+        }
         var removed = 0;
-        foreach (var id in ids)
+        foreach (var id in state.Public.LockFiles)
         {
             var file = LockFile(id);
             if (!File.Exists(file) || Db.Scalar(db, "SELECT 1 FROM sessions WHERE id=$p0", [id]) is not null || SessionLocks.IsHeld(file)) continue;

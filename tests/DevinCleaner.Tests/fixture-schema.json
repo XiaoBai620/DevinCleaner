@@ -57,11 +57,46 @@
   {
     "name": "tool_call_state",
     "type": "table",
-    "sql": "CREATE TABLE tool_call_state (\n    session_id    TEXT    NOT NULL,\n    tool_call_id  TEXT    NOT NULL,\n    -- Serialised acp::ToolCall JSON (the initial ToolCall event).\n    -- Nullable: may be absent for interrupted sessions where the tool result\n    -- was saved but resolve_and_commit did not complete.\n    tool_call_json     TEXT,\n    -- Serialised acp::ToolCallUpdate JSON (the final completion update).\n    tool_call_update_json TEXT,\n    PRIMARY KEY (session_id, tool_call_id),\n    FOREIGN KEY (session_id) REFERENCES sessions(id)\n)"
+    "sql": "CREATE TABLE tool_call_state (\n    session_id    TEXT    NOT NULL,\n    tool_call_id  TEXT    NOT NULL,\n    -- Serialised acp::ToolCall JSON (the initial ToolCall event).\n    -- Nullable: may be absent for interrupted sessions where the tool result\n    -- was saved but resolve_and_commit did not complete.\n    tool_call_json     TEXT,\n    -- Serialised acp::ToolCallUpdate JSON (the final completion update).\n    tool_call_update_json TEXT, source_node_ids TEXT,\n    PRIMARY KEY (session_id, tool_call_id),\n    FOREIGN KEY (session_id) REFERENCES sessions(id)\n)"
   },
   {
     "name": "idx_sessions_hidden",
     "type": "index",
     "sql": "CREATE INDEX idx_sessions_hidden ON sessions(hidden)"
+  },
+  {
+    "name": "subagent_heads",
+    "type": "table",
+    "sql": "CREATE TABLE subagent_heads (\n    session_id    TEXT    NOT NULL,\n    agent_id      TEXT    NOT NULL,\n    chain_node_id INTEGER NOT NULL,\n    updated_at    INTEGER NOT NULL,\n    PRIMARY KEY (session_id, agent_id),\n    FOREIGN KEY (session_id) REFERENCES sessions(id)\n)"
+  },
+  {
+    "name": "message_search",
+    "type": "table",
+    "sql": "CREATE VIRTUAL TABLE message_search USING fts5(\n  content,\n  content = '',\n  contentless_delete = 1,\n  tokenize = 'unicode61'\n)"
+  },
+  {
+    "name": "message_search_after_insert",
+    "type": "trigger",
+    "sql": "CREATE TRIGGER message_search_after_insert\nAFTER INSERT ON message_nodes\nWHEN CASE WHEN json_valid(new.chat_message) THEN\n  (json_extract(new.chat_message, '$.role') = 'assistant'\n   OR (json_extract(new.chat_message, '$.role') = 'user'\n       AND json_extract(new.chat_message, '$.metadata.is_user_input') = 1))\n  AND typeof(json_extract(new.chat_message, '$.content')) = 'text'\n  AND json_extract(new.chat_message, '$.content') <> ''\nELSE 0 END\nBEGIN\n  INSERT INTO message_search (rowid, content)\n  VALUES (new.row_id, json_extract(new.chat_message, '$.content'));\nEND"
+  },
+  {
+    "name": "message_search_after_delete",
+    "type": "trigger",
+    "sql": "CREATE TRIGGER message_search_after_delete\nAFTER DELETE ON message_nodes\nBEGIN\n  DELETE FROM message_search WHERE rowid = old.row_id;\nEND"
+  },
+  {
+    "name": "message_search_after_update",
+    "type": "trigger",
+    "sql": "CREATE TRIGGER message_search_after_update\nAFTER UPDATE OF chat_message ON message_nodes\nBEGIN\n  DELETE FROM message_search WHERE rowid = old.row_id;\n  INSERT INTO message_search (rowid, content)\n  SELECT new.row_id, json_extract(new.chat_message, '$.content')\n   WHERE CASE WHEN json_valid(new.chat_message) THEN\n     (json_extract(new.chat_message, '$.role') = 'assistant'\n      OR (json_extract(new.chat_message, '$.role') = 'user'\n          AND json_extract(new.chat_message, '$.metadata.is_user_input') = 1))\n     AND typeof(json_extract(new.chat_message, '$.content')) = 'text'\n     AND json_extract(new.chat_message, '$.content') <> ''\n   ELSE 0 END;\nEND"
+  },
+  {
+    "name": "live_row_times",
+    "type": "table",
+    "sql": "CREATE TABLE live_row_times (\n    session_id  TEXT NOT NULL,\n    row_key     TEXT NOT NULL,\n    started_at  TEXT NOT NULL,\n    PRIMARY KEY (session_id, row_key)\n)"
+  },
+  {
+    "name": "session_window_tools",
+    "type": "table",
+    "sql": "CREATE TABLE session_window_tools (\n    session_id        TEXT PRIMARY KEY,\n    window_tools_json TEXT NOT NULL,\n    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE\n)"
   }
 ]

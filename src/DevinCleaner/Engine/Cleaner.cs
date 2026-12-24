@@ -64,14 +64,18 @@ public sealed partial class Cleaner
         return db;
     }
 
-    private static bool SchemaSupported(SqliteConnection db) => Db.SchemaHash(db) == Catalog.SchemaHash;
-
     public Snapshot Snapshot()
+    {
+        using var db = OpenRead();
+        return ReadSnapshot(db, out _);
+    }
+
+    private Snapshot ReadSnapshot(SqliteConnection db, out Catalog.Layout? layout)
     {
         Hooks.DuringRead?.Invoke();
         var warnings = new List<string>();
-        using var db = OpenRead();
-        var supported = SchemaSupported(db);
+        layout = Catalog.Identify(db);
+        var supported = layout is not null;
         if (!supported) warnings.Add("sessions.db 的结构与已验证版本不同（Devin 可能已更新），只允许浏览，不能删除。");
         var stats = Db.Rows(db, "SELECT session_id, count(*), coalesce(sum(octet_length(chat_message)),0) FROM message_nodes GROUP BY session_id")
             .ToDictionary(r => (string)r[0]!, r => ((long)r[1]!, (long)r[2]!));
@@ -107,25 +111,16 @@ public sealed partial class Cleaner
             .Order(StringComparer.Ordinal).ToList();
     }
 
-    internal static SessionStamp Stamp(SqliteConnection db, string id)
+    private static SessionStamp Stamp(SqliteConnection db, Catalog.Layout layout, string id)
     {
         object[] args = [id];
         var last = Db.Scalar(db, "SELECT last_activity_at FROM sessions WHERE id=$p0", args) as long?
             ?? throw new CleanerException($"会话 {id} 已不存在，请刷新后重新选择。");
         var messages = Db.Rows(db, "SELECT count(*), coalesce(max(row_id),0) FROM message_nodes WHERE session_id=$p0", args)[0];
-        return new SessionStamp(last, (long)messages[0]!, (long)messages[1]!,
-            Db.Long(db, "SELECT count(*) FROM tool_call_state WHERE session_id=$p0", args),
-            Db.Long(db, "SELECT count(*) FROM prompt_history WHERE session_id=$p0", args),
-            Db.Long(db, "SELECT count(*) FROM rendered_commits WHERE session_id=$p0", args));
+        var rows = new Dictionary<string, long> { [Catalog.SessionTable] = 1, ["message_nodes"] = (long)messages[0]! };
+        foreach (var table in layout.ChildTables)
+            if (table != "message_nodes")
+                rows[table] = Db.Long(db, $"SELECT count(*) FROM {table} WHERE session_id=$p0", args);
+        return new SessionStamp(last, (long)messages[1]!, rows);
     }
-
-    internal static long RowsOf(SessionStamp stamp, string table) => table switch
-    {
-        Catalog.SessionTable => 1,
-        "message_nodes" => stamp.Messages,
-        "tool_call_state" => stamp.ToolCalls,
-        "prompt_history" => stamp.Prompts,
-        "rendered_commits" => stamp.Commits,
-        _ => throw new ArgumentOutOfRangeException(nameof(table)),
-    };
 }

@@ -41,9 +41,13 @@ public sealed record BackupInfo(string Path, DateTimeOffset CreatedAt, long Byte
 
 public sealed record RestoreResult(int Restored, IReadOnlyList<string> Skipped);
 
-internal sealed record SessionStamp(long LastActivity, long Messages, long MaxRow, long ToolCalls, long Prompts, long Commits);
+internal sealed record SessionStamp(long LastActivity, long MaxRow, IReadOnlyDictionary<string, long> Rows)
+{
+    public bool Matches(SessionStamp other) => LastActivity == other.LastActivity && MaxRow == other.MaxRow
+        && Rows.Count == other.Rows.Count && Rows.All(r => other.Rows.TryGetValue(r.Key, out var n) && n == r.Value);
+}
 
-internal sealed record PlanState(Plan Public, Dictionary<string, SessionStamp> Stamps);
+internal sealed record PlanState(Plan Public, Catalog.Layout Layout, Dictionary<string, SessionStamp> Stamps);
 
 // Seams for fault-injection tests; all null in production.
 internal sealed class TestHooks

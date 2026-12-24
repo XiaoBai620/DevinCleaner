@@ -18,8 +18,11 @@ public sealed class Fixture : IDisposable
         """{"message_id":"m2","role":"assistant","content":"invented answer","metadata":null}""",
     ];
 
-    private static readonly List<SchemaObject> Schema =
-        JsonSerializer.Deserialize<List<SchemaObject>>(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "fixture-schema.json")), new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+    private static List<SchemaObject> ReadSchema(string file) =>
+        JsonSerializer.Deserialize<List<SchemaObject>>(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, file)), new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+
+    private static readonly List<SchemaObject> Schema = ReadSchema("fixture-schema.json");
+    private static readonly List<SchemaObject> LegacySchema = ReadSchema("fixture-schema-v16.json");
 
     public string Base { get; }
     public string DataRoot { get; }
@@ -27,14 +30,15 @@ public sealed class Fixture : IDisposable
     public bool Running { get; set; }
     public Cleaner Cleaner { get; }
 
-    public Fixture()
+    public Fixture(bool legacy = false)
     {
+        SessionTables = legacy ? LegacyTables : [.. LegacyTables, "subagent_heads", "live_row_times", "session_window_tools"];
         Base = Directory.CreateTempSubdirectory(Prefix).FullName;
         DataRoot = Path.Combine(Base, "synthetic-devin");
         BackupRoot = Path.Combine(Base, "backups");
         try
         {
-            Populate();
+            Populate(legacy);
             Cleaner = new Cleaner(DataRoot, BackupRoot, () => new ProcessState(Running, Running ? ["devin (42)"] : []));
         }
         catch { Dispose(); throw; }
@@ -49,21 +53,28 @@ public sealed class Fixture : IDisposable
         if (Directory.Exists(full)) Directory.Delete(full, true);
     }
 
-    private void Populate()
+    private void Populate(bool legacy)
     {
         Directory.CreateDirectory(Path.Combine(DataRoot, "session_locks"));
         using var db = Open();
         Exec(db, "PRAGMA journal_mode=WAL");
-        foreach (var type in new[] { "table", "index" })
-            foreach (var o in Schema.Where(x => x.Type == type)) Exec(db, o.Sql);
-        for (var v = 1; v <= 16; v++) Exec(db, "INSERT INTO refinery_schema_history VALUES ($p0,$p1,'2026-01-01','0')", v, $"migration_{v}");
+        // The virtual table creates its own FTS5 shadow tables. Install triggers before inserting messages.
+        foreach (var o in legacy ? LegacySchema : Schema) Exec(db, o.Sql);
+        for (var v = 1; v <= (legacy ? 16 : 21); v++) Exec(db, "INSERT INTO refinery_schema_history VALUES ($p0,$p1,'2026-01-01','0')", v, $"migration_{v}");
         for (var i = 0; i < Ids.Length; i++)
         {
             Exec(db, "INSERT INTO sessions (id,working_directory,backend_type,model,agent_mode,created_at,last_activity_at,title,hidden,main_chain_id) VALUES ($p0,$p1,'local','synthetic-model','normal',$p2,$p3,$p4,$p5,2)",
                 Ids[i], $@"C:\synthetic\project-{i}", 1780000000L + i, 1780001000L + i, $"Synthetic chat {i + 1}", i == 2 ? 1 : 0);
             for (var n = 0; n < 3; n++)
                 Exec(db, "INSERT INTO message_nodes (session_id,node_id,parent_node_id,chat_message,created_at) VALUES ($p0,$p1,$p2,$p3,1)", Ids[i], n, n == 0 ? null : n - 1, Messages[n]);
-            Exec(db, "INSERT INTO tool_call_state VALUES ($p0,'call-1','{}','{}')", Ids[i]);
+            Exec(db, "INSERT INTO tool_call_state (session_id,tool_call_id,tool_call_json,tool_call_update_json) VALUES ($p0,'call-1','{}','{}')", Ids[i]);
+            if (!legacy)
+            {
+                Exec(db, "UPDATE tool_call_state SET source_node_ids='[1,2]' WHERE session_id=$p0", Ids[i]);
+                Exec(db, "INSERT INTO subagent_heads VALUES ($p0,'agent-1',2,1)", Ids[i]);
+                Exec(db, "INSERT INTO live_row_times VALUES ($p0,'row-1','2026-12-24T00:00:00Z')", Ids[i]);
+                Exec(db, "INSERT INTO session_window_tools VALUES ($p0,'[]')", Ids[i]);
+            }
             Exec(db, "INSERT INTO prompt_history (content,timestamp,session_id) VALUES ('invented prompt',1,$p0)", Ids[i]);
             Exec(db, "INSERT INTO rendered_commits (session_id,sequence_number,rendered_html,created_at) VALUES ($p0,1,'<p>invented</p>',1)", Ids[i]);
             File.WriteAllText(LockPath(Ids[i]), "1\n");
@@ -102,7 +113,9 @@ public sealed class Fixture : IDisposable
         return (long)command.ExecuteScalar()!;
     }
 
-    public static readonly string[] SessionTables = ["sessions", "message_nodes", "tool_call_state", "prompt_history", "rendered_commits"];
+    private static readonly string[] LegacyTables = ["sessions", "message_nodes", "tool_call_state", "prompt_history", "rendered_commits"];
+    public IReadOnlyList<string> SessionTables { get; }
+    public const int RowsPerSession = 10;
 
     public long Total(string id) => SessionTables.Sum(t => Count(t, id));
 

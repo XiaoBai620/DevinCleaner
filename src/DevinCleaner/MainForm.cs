@@ -653,12 +653,12 @@ internal sealed class MainForm : Form
         tip.SetToolTip(summary, summary.Text);
         tip.SetToolTip(selectionCount, selectionCount.Text);
         var supported = state?.Supported == true;
-        preview.Enabled = !busy && state is not null && parts.Count > 0 && (selected.Count == 0 || supported);
+        preview.Enabled = !busy && supported && parts.Count > 0;
         preview.Text = busy ? "正在处理…" : "预览清理范围  →";
         refresh.Enabled = search.Enabled = filter.Enabled = list.Enabled = backups.Enabled = !busy;
         clearSearch.Enabled = !busy && search.TextLength > 0;
         clearSearch.Visible = search.TextLength > 0;
-        cleanLocks.Enabled = !busy && state is not null;
+        cleanLocks.Enabled = !busy && supported;
         viewConversation.Enabled = !busy && list.CurrentRow?.Tag is SessionInfo { Messages: > 0 };
         selectAll.Enabled = !busy && selectable.Count > 0;
         selectAll.Text = selectable.Count > 0 && selectable.All(s => selected.Contains(s.Id)) ? "取消结果选择" : "全选结果";
@@ -711,6 +711,7 @@ internal sealed class MainForm : Form
         }
         if (IsDisposed) return;
         state = snapshot;
+        if (!snapshot.Supported) cleanLocks.Checked = false;
         selected.IntersectWith(snapshot.Sessions.Where(s => s.CanDelete).Select(s => s.Id));
         diagnostics = [.. snapshot.Warnings];
         diagnosticsButton.Text = $"查看检查详情（{diagnostics.Count}）";
@@ -744,9 +745,11 @@ internal sealed class MainForm : Form
     private void SetProcess(ProcessState process)
     {
         var running = state?.Sessions.Count(s => s.Running) ?? 0;
-        processDot.ForeColor = process.Running ? DesktopTheme.Warning : DesktopTheme.Success;
-        processTitle.Text = process.Running ? "Devin 正在运行" : "准备就绪";
-        processDetail.Text = process.Running ? $"{running} 个会话运行中，将被跳过 · 其他会话可直接清理" : "未检测到 Devin 进程";
+        var readOnly = state is { Supported: false };
+        processDot.ForeColor = readOnly || process.Running ? DesktopTheme.Warning : DesktopTheme.Success;
+        processTitle.Text = readOnly ? "只读浏览" : process.Running ? "Devin 正在运行" : "准备就绪";
+        processDetail.Text = readOnly ? "数据库结构未验证，已暂停清理"
+            : process.Running ? $"{running} 个会话运行中，将被跳过 · 其他会话可直接清理" : "未检测到 Devin 进程";
         tip.SetToolTip(processTitle, process.Running ? string.Join(Environment.NewLine, process.Processes) : "未检测到 Devin 相关进程。");
         tip.SetToolTip(processDetail, $"{processDetail.Text}。\n数据目录：{cleaner.DataRoot}");
     }

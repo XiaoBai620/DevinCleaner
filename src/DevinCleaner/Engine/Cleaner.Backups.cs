@@ -22,7 +22,7 @@ public sealed partial class Cleaner
                         DateTimeOffset.FromUnixTimeSeconds((long)r[4]!), DateTimeOffset.FromUnixTimeSeconds((long)r[5]!), (long)r[6]! != 0, (long)r[7]!, 0, false,
                         Db.Scalar(db, "SELECT 1 FROM main.sessions WHERE id=$p0", [r[0]!]) is null ? null : "当前数据库中已有同 ID 的会话"))
                     .ToList();
-                result.Add(new BackupInfo(file.FullName, file.CreationTime, file.Length, sessions, CompatibilityProblem(db)));
+                result.Add(new BackupInfo(file.FullName, file.CreationTime, file.Length, sessions, CompatibilityProblem(db, out _)));
             }
             catch (Exception e) when (e is SqliteException or CleanerException or IOException)
             {
@@ -53,13 +53,13 @@ public sealed partial class Cleaner
     }
 
     // A backup can only be restored into the exact table layout it was taken from.
-    private static string? CompatibilityProblem(SqliteConnection db)
+    private static string? CompatibilityProblem(SqliteConnection db, out Catalog.Layout? layout)
     {
-        if (!SchemaSupported(db)) return "当前数据库结构未验证，不能恢复。";
-        foreach (var table in Catalog.BackupTables)
+        layout = Catalog.Identify(db);
+        if (layout is null) return "当前数据库结构未验证，不能恢复。";
+        foreach (var table in layout.BackupTables)
             if (Db.TableSql(db, "bak", table) is not { } sql || sql != Db.TableSql(db, "main", table)) return $"备份中的 {table} 表结构与当前数据库不同，不能恢复。";
-        var version = "SELECT coalesce(max(version),0) FROM {0}.refinery_schema_history";
-        if (Db.Long(db, string.Format(version, "bak")) != Db.Long(db, string.Format(version, "main"))) return "备份来自其他版本的 Devin，不能恢复。";
+        if (Db.Long(db, "SELECT coalesce(max(version),0) FROM bak.refinery_schema_history") != layout.Version) return "备份来自其他版本的 Devin，不能恢复。";
         return null;
     }
 
@@ -74,17 +74,17 @@ public sealed partial class Cleaner
             foreach (var id in ids) held.Add(SessionLocks.Acquire(LockFile(id)));
             using var db = Db.Open(DatabasePath, writable: true);
             Db.Exec(db, "ATTACH DATABASE $p0 AS bak", [full]);
-            if (CompatibilityProblem(db) is { } problem) throw new CleanerException(problem);
+            using var transaction = db.BeginTransaction(deferred: false);
+            if (CompatibilityProblem(db, out var layout) is { } problem) throw new CleanerException(problem);
             var skipped = new List<string>();
             var restored = 0;
-            using var transaction = db.BeginTransaction(deferred: false);
             foreach (var id in ids)
             {
                 object[] args = [id];
                 if (Db.Scalar(db, "SELECT 1 FROM bak.sessions WHERE id=$p0", args) is null) throw new CleanerException($"备份中没有会话 {id}。");
                 if (Db.Scalar(db, "SELECT 1 FROM main.sessions WHERE id=$p0", args) is not null) { skipped.Add(id); continue; }
                 Db.Exec(db, "INSERT INTO main.sessions SELECT * FROM bak.sessions WHERE id=$p0", args);
-                foreach (var table in Catalog.ChildTables)
+                foreach (var table in layout!.ChildTables)
                 {
                     var expected = Db.Long(db, $"SELECT count(*) FROM bak.{table} WHERE session_id=$p0", args);
                     Db.Exec(db, $"INSERT INTO main.{table} SELECT * FROM bak.{table} WHERE session_id=$p0", args);
